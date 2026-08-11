@@ -312,43 +312,168 @@ int kiwi_send_text(kiwi_client_t *client, const char *text) {
 // short control-plane MSG replies the Kiwi sends, not for audio frames.
 //
 
-int kiwi_recv_frame(kiwi_client_t *client, int *opcode, unsigned char *buf, size_t buf_len) {
+//
+// ssl_read_full
+//
+// SSL_read is not guaranteed to fill the buffer in one call, even for
+// payloads well within the connection's throughput -- large frames can
+// arrive split across multiple TLS records / TCP segments. Loops until
+// exactly len bytes are read or a real error/EOF occurs. Without this,
+// large frames (e.g. the Kiwi's load_cfg JSON burst) can be read short,
+// leaving unread bytes in the stream that desync every frame parsed
+// after them.
+//
+
+static int ssl_read_full(SSL *ssl, unsigned char *buf, int len) {
+
+	int total = 0;
+	int n;
+
+	while (total < len) {
+
+		n = SSL_read(ssl, buf + total, len - total);
+		if (n <= 0) {
+
+			int err = SSL_get_error(ssl, n);
+
+			if (err == SSL_ERROR_ZERO_RETURN) {
+				fprintf(stderr, "kiwi_client: peer sent clean TLS close_notify\n");
+			} else if (err == SSL_ERROR_SYSCALL) {
+				fprintf(stderr, "kiwi_client: connection reset at socket level\n");
+			} else {
+				fprintf(stderr, "kiwi_client: SSL_read failed, SSL error code %d\n", err);
+			}
+
+			return -1;
+		}
+
+		total += n;
+	}
+
+	return total;
+}
+
+//
+// read_one_fragment
+//
+// Reads exactly one WebSocket frame off the wire (which may be only a
+// fragment of a larger logical message). Returns the FIN bit via
+// *fin, the opcode via *opcode (0x0 for continuation fragments), and
+// the number of bytes actually copied into buf (which may be less
+// than the fragment's true payload size if buf_len is smaller -- any
+// excess is still drained from the wire and discarded, never left
+// sitting in the stream to desync the next read).
+//
+
+static int read_one_fragment(kiwi_client_t *client, int *fin, int *opcode, unsigned char *buf, size_t buf_len) {
 
 	unsigned char header[2];
-	int            n;
 	uint64_t       payload_len;
 	unsigned char  ext[8];
+	int            i;
+	size_t         copy_len;
+	size_t         discard_remaining;
 
-	n = SSL_read(client->ssl, header, 2);
-	if (n != 2) {
+	if (ssl_read_full(client->ssl, header, 2) < 0) {
 		return -1;
 	}
 
+	*fin    = (header[0] & 0x80) != 0;
 	*opcode = header[0] & 0x0F;
 	payload_len = header[1] & 0x7F;
 
 	if (payload_len == 126) {
-		SSL_read(client->ssl, ext, 2);
+		if (ssl_read_full(client->ssl, ext, 2) < 0) {
+			return -1;
+		}
 		payload_len = (ext[0] << 8) | ext[1];
 	} else if (payload_len == 127) {
-		SSL_read(client->ssl, ext, 8);
+		if (ssl_read_full(client->ssl, ext, 8) < 0) {
+			return -1;
+		}
 		payload_len = 0;
-		for (n = 0; n < 8; n++) {
-			payload_len = (payload_len << 8) | ext[n];
+		for (i = 0; i < 8; i++) {
+			payload_len = (payload_len << 8) | ext[i];
 		}
 	}
 
-	if (payload_len >= buf_len) {
-		payload_len = buf_len - 1;
+	copy_len = (payload_len < buf_len) ? payload_len : buf_len;
+
+	if (copy_len > 0) {
+		if (ssl_read_full(client->ssl, buf, (int) copy_len) < 0) {
+			return -1;
+		}
 	}
 
-	n = SSL_read(client->ssl, buf, (int) payload_len);
-	if (n < 0) {
-		return -1;
+	// Drain (and discard) whatever didn't fit -- the fragment's true
+	// size on the wire is payload_len regardless of buf_len, so any
+	// shortfall MUST still be read off the socket or the next frame
+	// header read will start mid-payload.
+	discard_remaining = payload_len - copy_len;
+	while (discard_remaining > 0) {
+
+		unsigned char scratch[512];
+		size_t        chunk = discard_remaining < sizeof(scratch) ? discard_remaining : sizeof(scratch);
+
+		if (ssl_read_full(client->ssl, scratch, (int) chunk) < 0) {
+			return -1;
+		}
+		discard_remaining -= chunk;
 	}
 
-	buf[n] = '\0';
-	return n;
+	if (copy_len < payload_len) {
+		fprintf(stderr, "kiwi_client: fragment payload (%lu) exceeds buffer (%zu), truncating (drained in full)\n",
+			(unsigned long) payload_len, buf_len);
+	}
+
+	return (int) copy_len;
+}
+
+//
+// kiwi_recv_frame
+//
+// Reads one complete logical message, reassembling RFC 6455
+// continuation fragments (opcode 0x0) until FIN=1. *opcode is set to
+// the opcode of the initial (non-continuation) fragment. Large
+// messages (e.g. the Kiwi's load_cfg burst) are commonly fragmented
+// by the server -- without this reassembly, callers would only ever
+// see the first fragment.
+//
+// If the caller's buffer fills before FIN=1, remaining fragments of
+// the same logical message are still read and discarded (never left
+// on the wire) so the stream stays in sync for the next call.
+//
+
+int kiwi_recv_frame(kiwi_client_t *client, int *opcode, unsigned char *buf, size_t buf_len) {
+
+	int fin;
+	int total = 0;
+	int n;
+	int buffer_full = 0;
+	int frag_opcode;
+	int first = 1;
+
+	do {
+		size_t remaining = buffer_full ? 0 : (buf_len - total - 1);
+
+		n = read_one_fragment(client, &fin, &frag_opcode, buf + total, remaining);
+		if (n < 0) {
+			return -1;
+		}
+		total += n;
+
+		if (first) {
+			*opcode = frag_opcode;
+			first = 0;
+		}
+
+		if ((size_t) total >= buf_len - 1) {
+			buffer_full = 1;
+		}
+	} while (!fin);
+
+	buf[total] = '\0';
+	return total;
 }
 
 //
@@ -365,7 +490,14 @@ int kiwi_recv_text(kiwi_client_t *client, char *buf, size_t buf_len) {
 	int opcode;
 	int n = kiwi_recv_frame(client, &opcode, (unsigned char *) buf, buf_len);
 
-	if (n < 0 || opcode != 0x1) {
+// Kiwi does not appear to use the WebSocket text opcode at all --
+// confirmed via kiwi-sniff-test against a live capture, every frame
+// (both ASCII "MSG ..." control lines and binary "SND"/"W/F" audio
+// data) arrives as opcode 0x2. The browser client tells them apart by
+// the payload's own prefix, not the WS opcode, so we do the same here:
+// only treat this as a text/control frame if the payload actually
+// starts with "MSG ".
+	if (n < 4 || (buf[0] != 'M' || buf[1] != 'S' || buf[2] != 'G')) {
 		return -1;
 	}
 

@@ -40,6 +40,8 @@ int main(void) {
 		int n = kiwi_recv_text(&client, reply, sizeof(reply));
 		if (n > 0) {
 			printf("  MSG: %s\n", reply);
+		} else {
+			printf("  (read %d returned no data / non-text frame)\n", i);
 		}
 	}
 
