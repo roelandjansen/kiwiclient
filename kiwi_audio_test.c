@@ -64,6 +64,14 @@ int main(void) {
 	// output, matching the values used by other known Kiwi clients.
 	kiwi_send_text(&client, "SET AR OK in=12000 out=44100");
 
+	// AGC and squelch parameters -- other known Kiwi clients send
+	// these right after AR negotiation. Not confirmed required on
+	// this specific firmware, but audio may be gated on the server
+	// having a complete channel config before it starts streaming.
+	kiwi_send_text(&client, "SET squelch=0 max=0");
+	kiwi_send_text(&client, "SET agc=1 hang=0 thresh=-100 slope=6 decay=1000 manGain=50");
+	kiwi_send_text(&client, "SET compression=1");
+
 	printf("listening for frames (text + binary) -- Ctrl-C to stop:\n");
 
 	for (i = 0; i < 200; i++) {
