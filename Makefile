@@ -16,5 +16,11 @@ kiwi-sniff-test: kiwi_client.o kiwi_sniff_test.o
 %.o: %.c kiwi_client.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+DIST_NAME = kiwiclient
+DIST_FILES = *.md *.c *.h LICENSE Makefile
+
 clean:
 	rm -f *.o kiwi-test kiwi-audio-test kiwi-sniff-test
+
+dist:
+	tar -czf $(DIST_NAME).tar.gz $(DIST_FILES)
